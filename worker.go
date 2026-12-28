@@ -24,24 +24,6 @@ func (c *Command) Run(ctx context.Context, outCh chan<- Status) error {
 	// make sure the new process and all children get a new process group ID
 	createProcessGroup(cmd)
 
-	// done is closed when the process has exited
-	done := make(chan struct{})
-
-	// wg tracks all goroutines started
-	var wg sync.WaitGroup
-
-	// start a goroutine which kills the process group when the context is cancelled
-	wg.Add(1)
-
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = killProcessGroup(cmd)
-		case <-done:
-		}
-		wg.Done()
-	}()
-
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -52,16 +34,37 @@ func (c *Command) Run(ctx context.Context, outCh chan<- Status) error {
 		return err
 	}
 
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+
+	go func() {
+		defer close(stopped)
+
+		select {
+		case <-ctx.Done():
+			_ = killProcessGroup(cmd)
+		case <-done:
+		}
+	}()
+
+	var wg sync.WaitGroup
+
 	wg.Add(1)
 	go c.tagLines(&wg, false, stdout, outCh) //nolint:wsl
 
 	wg.Add(1)
 	go c.tagLines(&wg, true, stderr, outCh) //nolint:wsl
 
-	err = cmd.Run()
-
-	close(done)
+	// Wait closes both pipes, so finish reading them first.
 	wg.Wait()
+
+	err = cmd.Wait()
+	close(done)
+	<-stopped
 
 	return err
 }
